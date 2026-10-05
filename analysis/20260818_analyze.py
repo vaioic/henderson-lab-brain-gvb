@@ -10,7 +10,7 @@ from scipy.spatial import cKDTree
 
 gvb_size = 6  # (Approx. 1.04 micron)
 
-output_dir = Path(r"../processed/2026-09-25")
+output_dir = Path(r"../processed/2026-10-05 NewClustering")
 output_dir.mkdir(exist_ok=True, parents=True)
 
 cell_mask = skimage.io.imread("../processed/2026-08-17 Dev/cell_masks.tif")
@@ -83,91 +83,274 @@ for idx in range(len(cell_props_psyn["label"])):
 
 H0, W0 = cell_mask.shape[:2]
 
-# Run the spot segmentation algorithm on all the images
+# # Run the spot segmentation algorithm on all the images
+# all_spot_df = []
+# for idx, file in enumerate(image_list):
+#     image = skimage.io.imread(file)
+
+#     diff_img = oic_toolkit.segment.difference_of_gaussians(image, d_min=3, d_max=15)
+
+#     # Calculate a threshold for the spots
+#     diff_median = np.median(diff_img)
+#     diff_std = np.std(diff_img)
+
+#     spot_thresh = diff_median + (5 * diff_std)
+
+#     mask_spot = diff_img > spot_thresh
+
+#     # Filter out spots that are not in a positive cell
+#     final_mask_spot = mask_spot.copy()
+#     final_mask_spot[final_cell_mask == 0] = False
+
+#     curr_spot_label = skimage.measure.label(final_mask_spot)
+
+#     # Get position of spots
+#     spot_props = skimage.measure.regionprops_table(
+#         curr_spot_label,
+#         final_cell_mask,
+#         properties=("label", "centroid", "feret_diameter_max"),
+#     )
+#     # TODO: In future, maybe replace feret diameter with a fitted profile
+
+#     # Measure intensity of the spots
+#     spot_props_intensity = skimage.measure.regionprops_table(
+#         curr_spot_label,
+#         image,
+#         properties=("intensity_mean",),
+#     )
+
+#     # Determine cell ID for each spot
+#     cell_id = []
+#     for spot_idx in range(len(spot_props["label"])):
+#         spot_y = int(spot_props["centroid-0"][spot_idx])
+#         spot_x = int(spot_props["centroid-1"][spot_idx])
+
+#         cell_id.append(final_cell_mask[spot_y, spot_x])
+
+#     spot_props["cell_id"] = np.array(cell_id)
+
+#     spot_props["intensity"] = spot_props_intensity["intensity_mean"]
+
+#     # Convert to DataFrame and store channel name
+#     spot_df = pd.DataFrame(spot_props)
+#     spot_df["channel"] = marker_name[idx]
+#     spot_df["feret_diameter_max"] = spot_df["feret_diameter_max"] * 0.1726
+
+#     all_spot_df.append(spot_df)
+
+#     # Save the unfiltered spot mask
+#     skimage.io.imsave(
+#         output_dir / ("raw_spots_mask_" + marker_name[idx] + ".tif"),
+#         final_mask_spot,
+#     )
+
+# df_all_spots = pd.concat(all_spot_df, ignore_index=True)
+
+import skimage.feature
+from scipy.optimize import curve_fit
+from scipy.spatial.distance import pdist, squareform
+
+
+def gaussian_2d(coords, amplitude, xo, yo, sigma, offset):
+    """Single 2D isotropic Gaussian model."""
+    x, y = coords
+    return (
+        offset
+        + amplitude
+        * np.exp(-(((x - float(xo)) ** 2 + (y - float(yo)) ** 2) / (2 * sigma**2)))
+    ).ravel()
+
+
+def non_max_suppression(df_channel, min_dist=4.0, score_col="intensity"):
+    """Suppresses duplicate spots within min_dist pixels in the same channel,
+
+    prioritizing spots with higher scores (intensity or R^2).
+    """
+    if len(df_channel) <= 1:
+        return df_channel
+
+    # Sort spots by highest quality/intensity first
+    df_sorted = df_channel.sort_values(by=score_col, ascending=False).copy()
+    coords = df_sorted[["centroid-0", "centroid-1"]].to_numpy()
+
+    keep = np.ones(len(df_sorted), dtype=bool)
+
+    for i in range(len(df_sorted)):
+        if not keep[i]:
+            continue
+        # Calculate Euclidean distances to all remaining lower-ranked spots
+        dists = np.linalg.norm(coords[i + 1 :] - coords[i], axis=1)
+        too_close_indices = np.where(dists < min_dist)[0] + (i + 1)
+        keep[too_close_indices] = False
+
+    return df_sorted[keep]
+
+
+# ==============================================================================
+# MAIN SPOT EXTRACTION LOOP
+# ==============================================================================
 all_spot_df = []
+PATCH_RADIUS = 3  # 7x7 local patch around candidate center
+R2_THRESHOLD = 0.70  # Minimum required R^2 fit quality (0.0 to 1.0)
+MIN_SPOT_DISTANCE = 4.0  # Minimum pixel distance between spots in same channel
+
 for idx, file in enumerate(image_list):
     image = skimage.io.imread(file)
 
-    diff_img = oic_toolkit.segment.difference_of_gaussians(image, d_min=3, d_max=15)
+    # 1. Difference of Gaussians for 3-4 px spots
+    diff_img = oic_toolkit.segment.difference_of_gaussians(image, d_min=1.0, d_max=4.0)
 
-    # Calculate a threshold for the spots
+    # 2. Dynamic thresholding
     diff_median = np.median(diff_img)
     diff_std = np.std(diff_img)
+    spot_thresh = diff_median + (3.0 * diff_std)
 
-    spot_thresh = diff_median + (5 * diff_std)
+    mask_spot = (diff_img > spot_thresh) & (final_cell_mask > 0)
 
-    mask_spot = diff_img > spot_thresh
-
-    # Filter out spots that are not in a positive cell
-    final_mask_spot = mask_spot.copy()
-    final_mask_spot[final_cell_mask == 0] = False
-
-    curr_spot_label = skimage.measure.label(final_mask_spot)
-
-    # Get position of spots
-    spot_props = skimage.measure.regionprops_table(
-        curr_spot_label,
-        final_cell_mask,
-        properties=("label", "centroid", "feret_diameter_max"),
-    )
-    # TODO: In future, maybe replace feret diameter with a fitted profile
-
-    # Measure intensity of the spots
-    spot_props_intensity = skimage.measure.regionprops_table(
-        curr_spot_label,
-        image,
-        properties=("intensity_mean",),
+    # 3. Initial local peak detection enforcing minimum 4 pixel seed spacing
+    local_max_coords = skimage.feature.peak_local_max(
+        diff_img,
+        min_distance=int(MIN_SPOT_DISTANCE),
+        threshold_abs=spot_thresh,
+        labels=mask_spot,
     )
 
-    # Determine cell ID for each spot
-    cell_id = []
-    for spot_idx in range(len(spot_props["label"])):
-        spot_y = int(spot_props["centroid-0"][spot_idx])
-        spot_x = int(spot_props["centroid-1"][spot_idx])
+    refined_spots = []
 
-        cell_id.append(final_cell_mask[spot_y, spot_x])
+    for r_peak, c_peak in local_max_coords:
+        # Define local bounding box
+        r_min, r_max = (
+            max(0, r_peak - PATCH_RADIUS),
+            min(image.shape[0], r_peak + PATCH_RADIUS + 1),
+        )
+        c_min, c_max = (
+            max(0, c_peak - PATCH_RADIUS),
+            min(image.shape[1], c_peak + PATCH_RADIUS + 1),
+        )
 
-    spot_props["cell_id"] = np.array(cell_id)
+        sub_img = image[r_min:r_max, c_min:c_max]
+        if sub_img.size == 0:
+            continue
 
-    spot_props["intensity"] = spot_props_intensity["intensity_mean"]
+        # Grid coordinates
+        grid_y, grid_x = np.mgrid[r_min:r_max, c_min:c_max]
+        coords_grid = (grid_x, grid_y)
 
-    # Convert to DataFrame and store channel name
-    spot_df = pd.DataFrame(spot_props)
-    spot_df["channel"] = marker_name[idx]
-    spot_df["feret_diameter_max"] = spot_df["feret_diameter_max"] * 0.1726
+        # Initial parameter guess
+        init_amp = float(image[r_peak, c_peak] - np.min(sub_img))
+        init_offset = float(np.min(sub_img))
+        p0 = [init_amp, float(c_peak), float(r_peak), 1.2, init_offset]
+        bounds = ([0, c_min, r_min, 0.5, 0], [np.inf, c_max, r_max, 3.0, np.inf])
+
+        try:
+            popt, pcov = curve_fit(
+                gaussian_2d,
+                coords_grid,
+                sub_img.ravel(),
+                p0=p0,
+                bounds=bounds,
+                maxfev=600,
+            )
+            amp_fit, xo_fit, yo_fit, sigma_fit, offset_fit = popt
+
+            # --- 4. Calculate Goodness-of-Fit (R^2) ---
+            y_true = sub_img.ravel().astype(float)
+            y_pred = gaussian_2d(coords_grid, *popt)
+
+            ss_res = np.sum((y_true - y_pred) ** 2)
+            ss_tot = np.sum((y_true - np.mean(y_true)) ** 2)
+            r2_score = 1.0 - (ss_res / ss_tot) if ss_tot > 0 else 0.0
+
+            # Reject fits that fail accuracy threshold
+            if r2_score < R2_THRESHOLD:
+                continue
+
+            fwhm_px = 2.355 * sigma_fit
+            cell_id = int(final_cell_mask[int(round(yo_fit)), int(round(xo_fit))])
+
+            refined_spots.append(
+                {
+                    "centroid-0": yo_fit,
+                    "centroid-1": xo_fit,
+                    "intensity": amp_fit,
+                    "sigma": sigma_fit,
+                    "r2_score": r2_score,
+                    "feret_diameter_max": fwhm_px * 0.1726,
+                    "cell_id": cell_id,
+                    "channel": marker_name[idx],
+                }
+            )
+        except RuntimeError, ValueError:
+            continue  # Ignore non-converged fits
+
+    # Convert channel results to DataFrame
+    spot_df = pd.DataFrame(refined_spots)
+
+    # --- 5. Apply Distance Non-Maximum Suppression per Channel ---
+    if not spot_df.empty:
+        spot_df = non_max_suppression(
+            spot_df, min_dist=MIN_SPOT_DISTANCE, score_col="intensity"
+        )
 
     all_spot_df.append(spot_df)
-
-    # Save the unfiltered spot mask
-    skimage.io.imsave(
-        output_dir / ("raw_spots_mask_" + marker_name[idx] + ".tif"),
-        final_mask_spot,
-    )
 
 df_all_spots = pd.concat(all_spot_df, ignore_index=True)
 
 # --- Try to identify the GVBs by clustering --- #
 
-from sklearn.cluster import MeanShift, estimate_bandwidth
+# from sklearn.cluster import MeanShift, estimate_bandwidth
 
+# coords = df_all_spots[["centroid-0", "centroid-1"]].to_numpy()
+
+# bandwidth = estimate_bandwidth(coords, quantile=0.2, n_samples=500)
+
+
+# ms = MeanShift(bandwidth=gvb_size, bin_seeding=True)
+# ms.fit(coords)
+# labels = ms.labels_
+# cluster_centers = ms.cluster_centers_
+
+# labels_unique = np.unique(labels)
+# n_clusters_ = len(labels_unique)
+
+# print("number of estimated clusters : %d" % n_clusters_)
+
+# df_all_spots["cluster_id"] = labels
+
+# df_all_spots.to_csv(output_dir / "spot_data.csv", index=False)
+
+from scipy.cluster.hierarchy import fcluster, linkage
+
+# 1. Extract coordinates and channel identifiers
 coords = df_all_spots[["centroid-0", "centroid-1"]].to_numpy()
+channels = df_all_spots["channel"].to_numpy()  # Update column name if needed
 
-bandwidth = estimate_bandwidth(coords, quantile=0.2, n_samples=500)
+# 2. Compute pairwise Euclidean distance matrix (in microns)
+dist_matrix = squareform(pdist(coords, metric="euclidean"))
 
+# 3. Enforce channel restriction: set distance between spots of the SAME channel to infinity
+same_channel = channels[:, None] == channels[None, :]
+dist_matrix_constrained = dist_matrix.copy()
+dist_matrix_constrained[same_channel] = 1e9
 
-ms = MeanShift(bandwidth=gvb_size, bin_seeding=True)
-ms.fit(coords)
-labels = ms.labels_
-cluster_centers = ms.cluster_centers_
+# Reset diagonal self-distance back to 0
+np.fill_diagonal(dist_matrix_constrained, 0)
 
-labels_unique = np.unique(labels)
-n_clusters_ = len(labels_unique)
+# 4. Perform complete linkage hierarchical clustering
+condensed_dist = squareform(dist_matrix_constrained)
+Z = linkage(condensed_dist, method="complete")
 
-print("number of estimated clusters : %d" % n_clusters_)
+# 5. Extract clusters where maximum pairwise distance inside any cluster is <= 1.5 microns
+max_diameter = gvb_size
+df_all_spots["cluster_id"] = fcluster(Z, t=max_diameter, criterion="distance")
 
-df_all_spots["cluster_id"] = labels
+n_clusters_ = df_all_spots["cluster_id"].nunique()
+print("Number of estimated clusters: %d" % n_clusters_)
+
+# df_all_spots["cluster_id"] = labels
 
 df_all_spots.to_csv(output_dir / "spot_data.csv", index=False)
+
 
 ## -- Visualization --- ##
 
@@ -203,16 +386,53 @@ df_all_spots.to_csv(output_dir / "spot_data.csv", index=False)
 
 # from skimage.draw import circle_perimeter
 
-# Make a picture showing the GVB identification
-image_with_circles = np.zeros_like(dapi_image)
+# # Make a picture showing the GVB identification
+# image_with_circles = np.zeros_like(dapi_image)
 
-# image_with_circles = composite.copy()
+# # image_with_circles = composite.copy()
+# H, W = image_with_circles.shape[:2]
+
+# radius = int(gvb_size)
+# white_color = np.array([1.0, 1.0, 0.0])  # RGB white
+
+# # MeanShift centers output as (row, col) -> (y, x)
+# for cy, cx in cluster_centers:
+#     r_center, c_center = int(round(cy)), int(round(cx))
+
+#     # Get perimeter coordinates, bounded by image dimensions
+#     rr, cc = skimage.draw.circle_perimeter(r_center, c_center, radius, shape=(H, W))
+
+#     # Calculate angles for each perimeter pixel to create a dotted effect
+#     angles = np.arctan2(rr - r_center, cc - c_center)
+#     # Filter pixels to create 12 distinct dots around the circle
+#     dotted_mask = np.sin(12 * angles) > 0
+
+#     # Draw white pixels onto the array
+#     image_with_circles[rr[dotted_mask], cc[dotted_mask]] = 1.0
+
+# image_with_circles = (image_with_circles * 65535).astype(np.uint16)
+
+
+cluster_centers_df = df_all_spots.groupby("cluster_id")[
+    ["centroid-0", "centroid-1"]
+].mean()
+
+# Extract (cy, cx) array equivalent to MeanShift's cluster_centers_
+cluster_centers = cluster_centers_df.to_numpy()
+
+# Optional: If you ONLY want to draw circles for multi-spot clusters (>1 channel spot)
+# multi_spot_ids = df_all_spots.groupby('cluster').filter(lambda x: len(x) > 1)
+# cluster_centers = multi_spot_ids.groupby('cluster')[['centroid-0', 'centroid-1']].mean().to_numpy()
+
+# ==============================================================================
+# 3. DRAW DOTTED CIRCLES AROUND CLUSTER CENTERS
+# ==============================================================================
+image_with_circles = np.zeros_like(dapi_image)
 H, W = image_with_circles.shape[:2]
 
 radius = int(gvb_size)
-white_color = np.array([1.0, 1.0, 0.0])  # RGB white
 
-# MeanShift centers output as (row, col) -> (y, x)
+# Loop over calculated cluster centers: cy = centroid-0 (row), cx = centroid-1 (col)
 for cy, cx in cluster_centers:
     r_center, c_center = int(round(cy)), int(round(cx))
 
@@ -221,12 +441,14 @@ for cy, cx in cluster_centers:
 
     # Calculate angles for each perimeter pixel to create a dotted effect
     angles = np.arctan2(rr - r_center, cc - c_center)
+
     # Filter pixels to create 12 distinct dots around the circle
     dotted_mask = np.sin(12 * angles) > 0
 
     # Draw white pixels onto the array
     image_with_circles[rr[dotted_mask], cc[dotted_mask]] = 1.0
 
+# Rescale float mask to uint16
 image_with_circles = (image_with_circles * 65535).astype(np.uint16)
 
 # Draw all the spots
@@ -242,7 +464,7 @@ for x, y in coords:
             x,
             y,
         ),
-        3,
+        1,
         shape=spots_image.shape,
     )
     spots_image[rr, cc] = 1.0
@@ -313,6 +535,8 @@ stack = np.stack(images, axis=0)
 
 tile_size = 256
 subresolutions = 2
+
+print(f"Writing to {output_dir / 'combined_2.ome.tif'}")
 
 with tiff.TiffWriter(output_dir / "combined_2.ome.tif", bigtiff=True) as tif:
     options = {
