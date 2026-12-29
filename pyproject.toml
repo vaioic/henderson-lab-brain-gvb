@@ -12,9 +12,10 @@ dependencies = [
     "numpy>=2.5.1",
     "oic-toolkit",
     "opencv-python>=5.0.0.93",
+    "pandas>=3.0.3",
     "scikit-image>=0.26.0",
     "scikit-learn>=1.9.0",
-    "segment-anything",
+    "scipy>=1.18.0",
     "simpleitk>=2.5.6",
     "tifffile>=2026.6.1",
     "torch>=2.13.0",
@@ -32,7 +33,6 @@ module-root = ""
 
 [tool.uv.sources]
 oic-toolkit = { path = "../../Toolboxes/oic-toolkit", editable = true }
-segment-anything = { git = "https://github.com/facebookresearch/segment-anything.git" }
 
 [tool.uv]
 override-dependencies = [
